@@ -91,11 +91,13 @@ import androidx.compose.material.icons.filled.PermMedia
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PlayCircleFilled
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.Screenshot
 import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shuffle
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.ViewCarousel
@@ -250,8 +252,9 @@ class MainActivity : ComponentActivity() {
                             },
                             onPermissionGranted = { currentScreen = AppScreen.Timeline },
                             onOpenSortedBrowser = { currentScreen = AppScreen.SortedBrowser },
+                            onOpenSkippedBrowser = { currentScreen = AppScreen.SkippedBrowser },
                             onQuickCleanSelected = { title, media ->
-                                currentScreen = AppScreen.Sorting(title, media, returnToSorted = false)
+                                currentScreen = AppScreen.Sorting(title, media)
                             },
                             sharedPreferences = sharedPreferences,
                             db = db
@@ -266,12 +269,23 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         )
+                        is AppScreen.SkippedBrowser -> SkippedMediaScreen(
+                            db = db,
+                            onBackToStart = { currentScreen = AppScreen.Start },
+                            onSortSkipped = { skippedMedia ->
+                                currentScreen = AppScreen.Sorting(
+                                    groupName = "Skipped Media",
+                                    media = skippedMedia,
+                                    returnToSkipped = true
+                                )
+                            }
+                        )
                         is AppScreen.Timeline -> TimelineScreen(
                             sharedPreferences = sharedPreferences,
                             db = db,
                             onBackToStart = { currentScreen = AppScreen.Start },
                             onGroupSelected = { groupName, media ->
-                                currentScreen = AppScreen.Sorting(groupName, media, returnToSorted = false)
+                                currentScreen = AppScreen.Sorting(groupName, media)
                             }
                         )
                         is AppScreen.Sorting -> SortingScreen(
@@ -280,10 +294,10 @@ class MainActivity : ComponentActivity() {
                             sharedPreferences = sharedPreferences,
                             db = db,
                             onBackToTimeline = {
-                                currentScreen = if (screen.returnToSorted) {
-                                    AppScreen.SortedBrowser
-                                } else {
-                                    AppScreen.Timeline
+                                currentScreen = when {
+                                    screen.returnToSorted -> AppScreen.SortedBrowser
+                                    screen.returnToSkipped -> AppScreen.SkippedBrowser
+                                    else -> AppScreen.Timeline
                                 }
                             }
                         )
@@ -297,11 +311,13 @@ class MainActivity : ComponentActivity() {
 sealed class AppScreen {
     object Start : AppScreen()
     object SortedBrowser : AppScreen()
+    object SkippedBrowser : AppScreen()
     object Timeline : AppScreen()
     data class Sorting(
         val groupName: String,
         val media: List<MediaData>,
-        val returnToSorted: Boolean = false
+        val returnToSorted: Boolean = false,
+        val returnToSkipped: Boolean = false
     ) : AppScreen()
 }
 
@@ -428,6 +444,10 @@ fun updateDailyStreak(context: Context, prefs: SharedPreferences) {
     }
 }
 
+private suspend fun getAllProcessedIds(db: PhotoSorterDatabase): Set<Long> = withContext(Dispatchers.IO) {
+    (db.decisionDao().getIdsByStatus("SEEN") + db.decisionDao().getIdsByStatus("SKIPPED")).toSet()
+}
+
 fun loadAllMedia(
     context: Context,
     processedIds: Set<Long>,
@@ -541,6 +561,97 @@ fun loadAllMedia(
     return mediaList
 }
 
+private suspend fun loadSkippedMedia(context: Context, db: PhotoSorterDatabase): List<MediaData> =
+    withContext(Dispatchers.IO) {
+        val skippedIds = (db.decisionDao().getIdsByStatus("SKIPPED") +
+                db.decisionDao().getIdsByStatus("SEEN")).toSet()
+        if (skippedIds.isEmpty()) return@withContext emptyList()
+
+        val result = mutableListOf<MediaData>()
+        val projection = mutableListOf(
+            MediaStore.Files.FileColumns._ID,
+            MediaStore.Files.FileColumns.DATA,
+            MediaStore.Files.FileColumns.DATE_ADDED,
+            "datetaken",
+            MediaStore.Files.FileColumns.MEDIA_TYPE,
+            MediaStore.Files.FileColumns.SIZE,
+            MediaStore.Files.FileColumns.DISPLAY_NAME,
+            MediaStore.Files.FileColumns.MIME_TYPE,
+            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Files.FileColumns.WIDTH,
+            MediaStore.Files.FileColumns.HEIGHT
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            projection.add(MediaStore.MediaColumns.IS_FAVORITE)
+        }
+
+        val selection = "(${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE} OR " +
+                "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO}) AND " +
+                "${MediaStore.Files.FileColumns.DATA} NOT LIKE ?"
+        val selectionArgs = arrayOf("%/PhotoSorter/%")
+
+        context.contentResolver.query(
+            MediaStore.Files.getContentUri("external"),
+            projection.toTypedArray(),
+            selection,
+            selectionArgs,
+            "${MediaStore.Files.FileColumns.DATE_ADDED} DESC"
+        )?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+            val dataCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATA)
+            val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_ADDED)
+            val dateTakenCol = cursor.getColumnIndex("datetaken")
+            val typeCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
+            val sizeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
+            val nameCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
+            val mimeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE)
+            val bucketCol = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+            val widthCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.WIDTH)
+            val heightCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.HEIGHT)
+            val favCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                cursor.getColumnIndex(MediaStore.MediaColumns.IS_FAVORITE)
+            } else -1
+
+            while (cursor.moveToNext()) {
+                val idLong = cursor.getLong(idCol)
+                if (!skippedIds.contains(idLong)) continue
+
+                val isVideo = cursor.getInt(typeCol) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+                val baseUri = if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                val dateAdded = cursor.getLong(dateCol)
+                val dateTaken = if (dateTakenCol >= 0) cursor.getLong(dateTakenCol) else 0L
+                val effectiveTaken = if (dateTaken > 0L) dateTaken else dateAdded * 1000L
+                val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
+                val name = if (nameCol >= 0) cursor.getString(nameCol) ?: "Media_$idLong" else "Media_$idLong"
+                val mime = if (mimeCol >= 0) cursor.getString(mimeCol) ?: (if (isVideo) "video/mp4" else "image/jpeg") else (if (isVideo) "video/mp4" else "image/jpeg")
+                val bucket = if (bucketCol >= 0) cursor.getString(bucketCol) ?: "Unknown" else "Unknown"
+                val width = if (widthCol >= 0) cursor.getInt(widthCol) else 0
+                val height = if (heightCol >= 0) cursor.getInt(heightCol) else 0
+                val isFav = if (favCol >= 0) cursor.getInt(favCol) == 1 else false
+                val path = if (dataCol >= 0) cursor.getString(dataCol) ?: "" else ""
+
+                result.add(
+                    MediaData(
+                        uri = ContentUris.withAppendedId(baseUri, idLong),
+                        id = idLong,
+                        dateSeconds = dateAdded,
+                        dateTakenMs = effectiveTaken,
+                        isVideo = isVideo,
+                        sizeBytes = size,
+                        displayName = name,
+                        mimeType = mime,
+                        bucketName = bucket,
+                        width = width,
+                        height = height,
+                        isFavorite = isFav,
+                        filePath = path
+                    )
+                )
+            }
+        }
+        result
+    }
+
 private fun loadSortedFolderGroups(context: Context): List<SortedFolderGroup> {
     val grouped = linkedMapOf<String, MutableList<MediaData>>()
     val projection = mutableListOf(
@@ -649,7 +760,6 @@ private suspend fun moveOrCopyMediaToCategory(
 
     val rootDirName = if (useDcimRoot) Environment.DIRECTORY_DCIM else Environment.DIRECTORY_PICTURES
 
-    // Fast-path: Instant filesystem rename on internal storage (avoids 3 GB freeze/OOM)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
         Environment.isExternalStorageManager() &&
         media.filePath.isNotBlank()
@@ -689,7 +799,6 @@ private suspend fun moveOrCopyMediaToCategory(
         }
     }
 
-    // Fallback: 256 KB buffered MediaStore copy on Dispatchers.IO (for SD cards)
     try {
         val resolver = context.contentResolver
         val cv = ContentValues().apply {
@@ -1323,6 +1432,189 @@ private fun SortedFoldersScreen(
     }
 }
 
+// ---------------- SKIPPED PICS & VIDEOS BROWSER SCREEN ---------------- //
+
+@Composable
+private fun SkippedMediaScreen(
+    db: PhotoSorterDatabase,
+    onBackToStart: () -> Unit,
+    onSortSkipped: (List<MediaData>) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var skippedMedia by remember { mutableStateOf<List<MediaData>>(emptyList()) }
+    var previewMedia by remember { mutableStateOf<MediaData?>(null) }
+    var isLoading by remember { mutableStateOf(true) }
+
+    LaunchedEffect(Unit) {
+        skippedMedia = loadSkippedMedia(context, db)
+        isLoading = false
+    }
+
+    if (previewMedia != null) {
+        val current = previewMedia!!
+        Dialog(
+            onDismissRequest = { previewMedia = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+                MediaViewer(
+                    media = current,
+                    contentScale = ContentScale.Fit,
+                    initialMuted = false,
+                    showVideoControls = true,
+                    modifier = Modifier.fillMaxSize()
+                )
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = {
+                            scope.launch(Dispatchers.IO) {
+                                db.decisionDao().deleteByIdAndStatus(current.id, "SKIPPED")
+                                db.decisionDao().deleteByIdAndStatus(current.id, "SEEN")
+                            }
+                            skippedMedia = skippedMedia.filter { it.id != current.id }
+                            previewMedia = null
+                            Toast.makeText(context, "Restored to main sorting queue", Toast.LENGTH_SHORT).show()
+                        },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = StudioIndigo)
+                    ) {
+                        Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Restore to Queue", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+
+                    IconButton(
+                        onClick = { previewMedia = null },
+                        modifier = Modifier
+                            .background(Color.Black.copy(alpha = 0.65f), CircleShape)
+                            .border(1.dp, Color.White.copy(alpha = 0.2f), CircleShape)
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
+                    }
+                }
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .padding(horizontal = 18.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 48.dp, bottom = 16.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.size(42.dp).clickable { onBackToStart() }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Default.ArrowBack, contentDescription = "Back", modifier = Modifier.size(20.dp))
+                    }
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column {
+                    Text(
+                        text = "Skipped Pics & Videos",
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${skippedMedia.size} items • ${formatSize(skippedMedia.sumOf { it.sizeBytes })}",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (skippedMedia.isNotEmpty()) {
+                Button(
+                    onClick = { onSortSkipped(skippedMedia) },
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Sort All", modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Sort All", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
+            }
+        }
+
+        if (isLoading) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+            }
+        } else if (skippedMedia.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.size(64.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.SkipNext, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(30.dp))
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text("No skipped pics or videos", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text("Swipe up on any photo or video while sorting to see it here.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+                }
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(bottom = 32.dp)
+            ) {
+                items(skippedMedia, key = { it.id }) { item ->
+                    Box(
+                        modifier = Modifier
+                            .aspectRatio(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .clickable { previewMedia = item }
+                    ) {
+                        AsyncImage(
+                            model = item.uri,
+                            contentDescription = item.displayName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        if (item.isVideo) {
+                            Icon(
+                                Icons.Default.PlayCircleFilled,
+                                contentDescription = "Video",
+                                tint = Color.White,
+                                modifier = Modifier.align(Alignment.Center).size(30.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---------------- START SCREEN (STUDIO BENTO LAYOUT) ---------------- //
 
 @Composable
@@ -1331,6 +1623,7 @@ fun StartScreen(
     onToggleDarkMode: () -> Unit,
     onPermissionGranted: () -> Unit,
     onOpenSortedBrowser: () -> Unit,
+    onOpenSkippedBrowser: () -> Unit,
     onQuickCleanSelected: (String, List<MediaData>) -> Unit,
     sharedPreferences: SharedPreferences,
     db: PhotoSorterDatabase
@@ -1363,6 +1656,7 @@ fun StartScreen(
     var allUnsortedMedia by remember { mutableStateOf<List<MediaData>>(emptyList()) }
     var isScanningBlur by remember { mutableStateOf(false) }
     var totalSortedCount by remember { mutableStateOf(0) }
+    var skippedMediaCount by remember { mutableStateOf(0) }
 
     val spaceSavedBytes = sharedPreferences.getLong("space_saved", 0L)
     val dailyStreak = sharedPreferences.getInt("daily_streak", 0)
@@ -1371,9 +1665,10 @@ fun StartScreen(
         withContext(Dispatchers.IO) {
             totalSortedCount = db.decisionDao().countByStatus("SEEN")
             if (hasStoragePermission(context)) {
-                val seenIds = db.decisionDao().getIdsByStatus("SEEN").toSet()
-                val all = loadAllMedia(context, seenIds, excludedFolders, excludeDownloads, excludeWhatsApp)
+                val processedIds = getAllProcessedIds(db)
+                val all = loadAllMedia(context, processedIds, excludedFolders, excludeDownloads, excludeWhatsApp)
                 allUnsortedMedia = all
+                skippedMediaCount = loadSkippedMedia(context, db).size
                 sharedPreferences.edit().putInt("unsorted_count", all.size).apply()
                 PhotoSorterWidget.refreshAll(context)
                 val cutoffMs = System.currentTimeMillis() - (expireDays * 24L * 60L * 60L * 1000L)
@@ -1726,6 +2021,66 @@ fun StartScreen(
                     }
                 }
                 Icon(Icons.Default.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+
+        // SKIPPED PICS & VIDEOS CARD (DIRECTLY BELOW SORTED PICS & VIDEOS)
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .clickable {
+                    if (hasStoragePermission(context)) onOpenSkippedBrowser()
+                    else Toast.makeText(context, "Grant storage permission first", Toast.LENGTH_SHORT).show()
+                },
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = StudioAmber.copy(alpha = 0.14f),
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.SkipNext, contentDescription = null, tint = StudioAmber, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column {
+                        Text("Skipped Pics & Videos", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            if (skippedMediaCount > 0) "$skippedMediaCount skipped item(s) • Review or sort"
+                            else "View & sort items you swiped up to skip",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (skippedMediaCount > 0) {
+                        Surface(
+                            color = StudioAmber.copy(alpha = 0.15f),
+                            shape = CircleShape
+                        ) {
+                            Text(
+                                "$skippedMediaCount",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = StudioAmber,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                    }
+                    Icon(Icons.Default.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
 
@@ -2103,12 +2458,12 @@ fun TimelineScreen(
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
-            val seenIds = db.decisionDao().getIdsByStatus("SEEN").toSet()
+            val processedIds = getAllProcessedIds(db)
             decideLaterIds = db.decisionDao().getIdsByStatus("LATER").toSet()
             val excluded = sharedPreferences.getStringSet("excluded_folders", emptySet())?.toSet() ?: emptySet()
             val excludeDownloads = sharedPreferences.getBoolean("exclude_downloads", false)
             val excludeWhatsApp = sharedPreferences.getBoolean("exclude_whatsapp", false)
-            allMedia = loadAllMedia(context, seenIds, excluded, excludeDownloads, excludeWhatsApp)
+            allMedia = loadAllMedia(context, processedIds, excluded, excludeDownloads, excludeWhatsApp)
             sharedPreferences.edit().putInt("unsorted_count", allMedia.size).apply()
             PhotoSorterWidget.refreshAll(context)
         }
@@ -2564,7 +2919,15 @@ fun SortingScreen(
 
     val markSeenInRoom: (Long) -> Unit = { id ->
         scope.launch(Dispatchers.IO) {
+            db.decisionDao().deleteByIdAndStatus(id, "SKIPPED")
             db.decisionDao().upsert(MediaDecisionEntity(id, "SEEN"))
+        }
+    }
+
+    val markSkippedInRoom: (Long) -> Unit = { id ->
+        scope.launch(Dispatchers.IO) {
+            db.decisionDao().deleteByIdAndStatus(id, "SEEN")
+            db.decisionDao().upsert(MediaDecisionEntity(id, "SKIPPED"))
         }
     }
 
@@ -2578,7 +2941,7 @@ fun SortingScreen(
                 mediaList = mediaList.drop(1)
             }
             isSkip -> {
-                markSeenInRoom(media.id)
+                markSkippedInRoom(media.id)
                 undoStack = undoStack + UndoAction(media, "Skip")
                 mediaList = mediaList.drop(1)
             }
@@ -3146,8 +3509,11 @@ fun SortingScreen(
                         ) { Text("Stage Trash (${selectedGridIds.size})") }
                         OutlinedButton(
                             onClick = {
-                                val toKeep = mediaList.filter { selectedGridIds.contains(it.id) }
-                                scope.launch(Dispatchers.IO) { db.decisionDao().upsertAll(toKeep.map { MediaDecisionEntity(it.id, "SEEN") }) }
+                                val toSkip = mediaList.filter { selectedGridIds.contains(it.id) }
+                                scope.launch(Dispatchers.IO) {
+                                    toSkip.forEach { db.decisionDao().deleteByIdAndStatus(it.id, "SEEN") }
+                                    db.decisionDao().upsertAll(toSkip.map { MediaDecisionEntity(it.id, "SKIPPED") })
+                                }
                                 mediaList = mediaList.filterNot { selectedGridIds.contains(it.id) }
                                 selectedGridIds = emptySet()
                             },
@@ -3514,7 +3880,14 @@ fun SortingScreen(
                         enabled = !isMovingLargeFile,
                         shape = CircleShape
                     ) {
-                        Text(if (groupName.startsWith("Re-sort:")) "Back to Sorted Gallery" else "Back to Timeline", fontWeight = FontWeight.Bold)
+                        Text(
+                            text = when {
+                                groupName.startsWith("Re-sort:") -> "Back to Sorted Gallery"
+                                groupName == "Skipped Media" -> "Back to Skipped Gallery"
+                                else -> "Back to Timeline"
+                            },
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
             }
@@ -3563,7 +3936,10 @@ fun SortingScreen(
                                         db.decisionDao().deleteByIdAndStatus(last.media.id, "SEEN")
                                     }
                                 }
-                                "Skip" -> scope.launch(Dispatchers.IO) { db.decisionDao().deleteByIdAndStatus(last.media.id, "SEEN") }
+                                "Skip" -> scope.launch(Dispatchers.IO) {
+                                    db.decisionDao().deleteByIdAndStatus(last.media.id, "SKIPPED")
+                                    db.decisionDao().deleteByIdAndStatus(last.media.id, "SEEN")
+                                }
                                 "Later" -> {
                                     decideLaterIds = decideLaterIds - last.media.id
                                     scope.launch(Dispatchers.IO) { db.decisionDao().deleteByIdAndStatus(last.media.id, "LATER") }
